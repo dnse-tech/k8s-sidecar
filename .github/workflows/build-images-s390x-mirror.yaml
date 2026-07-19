@@ -1,0 +1,152 @@
+name: Build s390x mirror image (k8s-sidecar)
+
+# Builds the linux/s390x k8s-sidecar image, then folds it together with
+# upstream's prebuilt linux/amd64 + arm64 + arm/v7 image into a multiarch
+# manifest published under ghcr.io/dnse-tech. Upstream layers are never
+# rebuilt -- only re-referenced -- so those manifests remain byte for byte
+# the official kiwigrid release.
+#
+# Runs on a NATIVE s390x runner rather than QEMU on X64: no musllinux wheels
+# are published for s390x, so every native extension is compiled from source,
+# including the Rust-based pydantic-core. That compile is far too slow to
+# emulate.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "k8s-sidecar release version to mirror (must exist upstream for amd64/arm64)"
+        required: true
+        default: "2.1.2"
+  push:
+    tags:
+      # e.g. 2.1.2-s390x
+      - "[0-9]+.[0-9]+.[0-9]+-s390x"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  UPSTREAM_REGISTRY: ghcr.io/kiwigrid
+  TARGET_REGISTRY: ghcr.io/dnse-tech
+  IMAGE: k8s-sidecar
+
+jobs:
+  mirror-s390x:
+    name: Build s390x natively and merge with upstream
+    runs-on: [self-hosted, s390x]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          v="${{ github.event.inputs.version }}"
+          [ -z "$v" ] && v="${GITHUB_REF_NAME%-s390x}"
+          case "$v" in [0-9]*) ;; *) v="2.1.2" ;; esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      # Disk is the recurring constraint on the s390x host (~18-20G per build).
+      - name: Reclaim disk
+        run: |
+          docker builder prune -af || true
+          docker image prune -af || true
+          df -h /
+
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push s390x image
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The default "docker" driver cannot push manifests, so build through
+          # a docker-container builder. Creating it is idempotent across runs.
+          docker buildx create --name s390x-builder --driver docker-container 2>/dev/null || true
+          docker buildx build --builder s390x-builder \
+            --platform linux/s390x \
+            --provenance=false --sbom=false \
+            -f Dockerfile \
+            -t "${TARGET_REGISTRY}/${IMAGE}:${VERSION}-s390x" \
+            --push .
+
+      - name: Smoke test the s390x image
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Exercises the source-compiled Rust extension, not just the import.
+          docker run --rm --entrypoint python \
+            "${TARGET_REGISTRY}/${IMAGE}:${VERSION}-s390x" -c '
+          import platform, kubernetes, fastapi
+          from pydantic import BaseModel
+          class M(BaseModel):
+              a: int
+              b: str
+          assert platform.machine() == "s390x", platform.machine()
+          assert M(a=1, b="x").model_dump_json() == "{\"a\":1,\"b\":\"x\"}"
+          print("ok", platform.machine())'
+
+      - name: Create multiarch manifest (upstream amd64/arm64/armv7 + our s390x)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          # imagetools create copies the referenced upstream manifests and our
+          # s390x manifest into one multiarch list in the target repo. Upstream
+          # images are not rebuilt, only re-referenced.
+          docker buildx imagetools create \
+            -t "${TARGET_REGISTRY}/${IMAGE}:${VERSION}" \
+            "${UPSTREAM_REGISTRY}/${IMAGE}:${VERSION}" \
+            "${TARGET_REGISTRY}/${IMAGE}:${VERSION}-s390x"
+
+          digest=$(docker buildx imagetools inspect \
+            "${TARGET_REGISTRY}/${IMAGE}:${VERSION}" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "${TARGET_REGISTRY}/${IMAGE}:${VERSION}@${digest}" \
+            | tee image-digest-${IMAGE}-${VERSION}.txt
+
+      - name: Verify upstream children are untouched and s390x is present
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The mirror is only correct if every upstream child digest survived
+          # the merge unchanged. A drifted amd64 digest means we rebuilt what
+          # we were supposed to re-reference.
+          docker buildx imagetools inspect --raw \
+            "${TARGET_REGISTRY}/${IMAGE}:${VERSION}" > ours.json
+          docker buildx imagetools inspect --raw \
+            "${UPSTREAM_REGISTRY}/${IMAGE}:${VERSION}" > upstream.json
+          python3 - <<'EOF'
+          import json, sys
+
+          def children(path):
+              manifests = json.load(open(path))["manifests"]
+              out = {}
+              for m in manifests:
+                  p = m.get("platform", {})
+                  if p.get("architecture") in (None, "unknown"):
+                      continue  # attestation manifests
+                  out[p["architecture"] + p.get("variant", "")] = m["digest"]
+              return out
+
+          ours, upstream = children("ours.json"), children("upstream.json")
+          failed = False
+          for arch, digest in upstream.items():
+              ok = ours.get(arch) == digest
+              print(("MATCH  " if ok else "DIFFER "), arch, digest)
+              failed |= not ok
+          if "s390x" not in ours:
+              print("MISSING s390x child")
+              failed = True
+          sys.exit(1 if failed else 0)
+          EOF
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-k8s-sidecar-s390x-mirror
+          path: image-digest-*.txt
