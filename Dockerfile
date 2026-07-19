@@ -6,22 +6,25 @@ FROM base AS builder
 # TARGETPLATFORM is automatically set by buildx (e.g. to "linux/s390x")
 ARG TARGETPLATFORM
 WORKDIR /app
-RUN python -m venv .venv && .venv/bin/pip install --no-cache-dir -U pip setuptools
 COPY        src/ /app/
-# No musllinux wheels are published for s390x, so every native extension
-# (incl. the Rust-based pydantic-core) is compiled from source here.
+# No musllinux wheels exist for s390x, so every native extension is compiled
+# from source. constraints.txt freezes the dependency set to the versions the
+# released amd64/arm64 legs resolved to; those also stay within the MSRV of the
+# Rust toolchain Alpine 3.22 ships (1.87), which the newest ones no longer do.
 RUN case "$TARGETPLATFORM" in \
-        "linux/s390x") apk add --no-cache gcc g++ musl-dev libffi-dev openssl-dev cargo ;; \
+        "linux/s390x") apk add --no-cache gcc g++ musl-dev libffi-dev openssl-dev cargo; \
+                       export PIP_CONSTRAINT=/app/constraints.txt ;; \
         *) apk add --no-cache gcc ;; \
     esac && \
+    python -m venv .venv && .venv/bin/pip install --no-cache-dir -U pip setuptools && \
 	.venv/bin/pip install --no-cache-dir -r requirements.txt && \
-    rm requirements.txt && \
+    rm requirements.txt constraints.txt && \
 	find /app/.venv \( -type d -a -name test -o -name tests \) -o \( -type f -a -name '*.pyc' -o -name '*.pyo' \) -exec rm -rf '{}' \+
 
 
 FROM base
 ARG TARGETPLATFORM
-# Source-compiled extensions link against the shared runtime libs.
+# The source-compiled extensions link against the shared runtime libs.
 RUN case "$TARGETPLATFORM" in \
         "linux/s390x") apk add --no-cache libgcc libstdc++ ;; \
     esac
