@@ -11,17 +11,17 @@ name: Build s390x mirror image (k8s-sidecar)
 # including the Rust-based pydantic-core. That compile is far too slow to
 # emulate.
 
+# Dispatched from the default branch, but the build always runs against the
+# per-version mirror branch "<version>-s390x" (branched off the upstream release
+# tag and carrying the s390x Dockerfile changes). Default-branch source tracks
+# upstream HEAD and would build the wrong release.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "k8s-sidecar release version to mirror (must exist upstream for amd64/arm64)"
+        description: "k8s-sidecar release version to mirror (needs an upstream image and a <version>-s390x branch)"
         required: true
         default: "2.1.2"
-  push:
-    tags:
-      # e.g. 2.1.2-s390x
-      - "[0-9]+.[0-9]+.[0-9]+-s390x"
 
 permissions:
   contents: read
@@ -37,15 +37,21 @@ jobs:
     name: Build s390x natively and merge with upstream
     runs-on: [self-hosted, s390x]
     steps:
-      - uses: actions/checkout@v4
-
+      # Resolved before checkout: it selects which ref gets checked out.
       - name: Resolve version
         id: ver
         run: |
-          v="${{ github.event.inputs.version }}"
-          [ -z "$v" ] && v="${GITHUB_REF_NAME%-s390x}"
-          case "$v" in [0-9]*) ;; *) v="2.1.2" ;; esac
+          set -euo pipefail
+          v="${{ inputs.version }}"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::version '$v' is not a release version like 2.1.2"; exit 1 ;;
+          esac
           echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: "${{ steps.ver.outputs.version }}-s390x"
 
       # Disk is the recurring constraint on the s390x host (~18-20G per build).
       - name: Reclaim disk
